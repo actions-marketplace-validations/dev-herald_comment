@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 vi.mock('@actions/core');
 
 import { buildRequestConfig, validateInputs } from '../validation';
+import { SIGNAL_TYPES } from '../signal-type';
 import type { ActionInputs, TemplateCommentRequest } from '../types';
 
 // ---------------------------------------------------------------------------
@@ -31,6 +32,7 @@ function makeDeploymentInputs(overrides: Partial<ActionInputs> = {}): ActionInpu
     stickyId: '',
     apiUrl: BASE_URL,
     signal: '',
+    signals: '',
     include: '',
     enableCve: '',
     maxDeps: '',
@@ -156,6 +158,115 @@ describe('buildRequestConfig – CUSTOM_TABLE template', () => {
     };
     expect(data.rows[0].cells[0].markdown).toBe('[label](https://example.com)');
     expect(data.rows[0].cells[1].markdown).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// INITIATIVE template
+// ---------------------------------------------------------------------------
+
+describe('buildRequestConfig – INITIATIVE template', () => {
+  function initiativeInputs(overrides: Partial<ActionInputs> = {}): ActionInputs {
+    return makeDeploymentInputs({
+      template: 'INITIATIVE',
+      templateData: JSON.stringify({
+        initiatives: {
+          'emotion-to-panda': { files: 10, usages: 80 },
+        },
+      }),
+      ...overrides,
+    });
+  }
+
+  it('posts current counts to the template endpoint', () => {
+    const config = buildRequestConfig(initiativeInputs());
+
+    expect(config.mode).toBe('template');
+    expect(config.endpoint).toBe(`${BASE_URL}/comment/template`);
+    const body = config.requestBody as TemplateCommentRequest;
+    expect(body.template).toBe('INITIATIVE');
+    expect(body.prNumber).toBe(42);
+    expect(body.stickyId).toBeUndefined();
+    expect(body.data).toEqual({
+      initiatives: {
+        'emotion-to-panda': { files: 10, usages: 80 },
+      },
+    });
+    expect(body.data).not.toHaveProperty('before');
+    expect(body.data).not.toHaveProperty('after');
+    expect(body.data).not.toHaveProperty('delta');
+    expect(body.data).not.toHaveProperty('timestamp');
+    expect(body.data).not.toHaveProperty('commitSha');
+    expect(body.data).not.toHaveProperty('showTimestamp');
+  });
+
+  it('includes stickyId only when sticky-id is set', () => {
+    const withSticky = buildRequestConfig(initiativeInputs({ stickyId: 'initiatives' }));
+    expect((withSticky.requestBody as TemplateCommentRequest).stickyId).toBe('initiatives');
+
+    const withoutSticky = buildRequestConfig(initiativeInputs({ stickyId: '   ' }));
+    expect((withoutSticky.requestBody as TemplateCommentRequest).stickyId).toBeUndefined();
+  });
+
+  it('rejects MIGRATION before a request body is built', () => {
+    const inputs = initiativeInputs({ template: 'MIGRATION' });
+    expect(() => buildRequestConfig(inputs)).toThrow(/MIGRATION template is no longer accepted/);
+    expect(() => buildRequestConfig(inputs)).toThrow(/template: "INITIATIVE"/);
+  });
+
+  it('rejects an empty initiatives object', () => {
+    const inputs = initiativeInputs({
+      templateData: JSON.stringify({ initiatives: {} }),
+    });
+    expect(() => buildRequestConfig(inputs)).toThrow(/at least one initiative/i);
+  });
+
+  it.each(['Emotion', 'a--b', `${'a'.repeat(81)}`])('rejects slug "%s"', (slug) => {
+    const inputs = initiativeInputs({
+      templateData: JSON.stringify({
+        initiatives: { [slug]: { files: 1 } },
+      }),
+    });
+    expect(() => buildRequestConfig(inputs)).toThrow();
+  });
+
+  it('rejects a non-finite metric', () => {
+    const inputs = initiativeInputs({
+      templateData: '{"initiatives":{"emotion-to-panda":{"files":1e309}}}',
+    });
+    expect(() => buildRequestConfig(inputs)).toThrow(/number/i);
+  });
+
+  it('rejects an empty metric map', () => {
+    const inputs = initiativeInputs({
+      templateData: JSON.stringify({
+        initiatives: { 'emotion-to-panda': {} },
+      }),
+    });
+    expect(() => buildRequestConfig(inputs)).toThrow(/at least one metric/);
+  });
+
+  it.each(['before', 'after', 'delta', 'timestamp', 'commitSha'] as const)(
+    'rejects reserved field "%s"',
+    (field) => {
+      const inputs = initiativeInputs({
+        templateData: JSON.stringify({
+          initiatives: { 'emotion-to-panda': { files: 10, [field]: 1 } },
+        }),
+      });
+      expect(() => buildRequestConfig(inputs)).toThrow(new RegExp(`Do not send "${field}"`));
+    }
+  );
+});
+
+describe('signals', () => {
+  it('does not add an INITIATIVE signal', () => {
+    expect(SIGNAL_TYPES).toEqual([
+      'DEPENDENCY_DIFF',
+      'TEST_RESULTS',
+      'NEW_DEPENDENCY',
+      'BUNDLE_ANALYSIS',
+    ]);
   });
 });
 
@@ -337,6 +448,7 @@ describe('validateInputs', () => {
       stickyId: '',
       apiUrl: BASE_URL,
       signal: '',
+      signals: '',
       include: '',
       enableCve: '',
       maxDeps: '',
@@ -429,6 +541,73 @@ describe('validateInputs', () => {
     expect(() =>
       validateInputs(makeRawInputs({ signal: 'TEST_RESULTS' }))
     ).not.toThrow();
+  });
+
+  it('throws when "signals" is combined with "signal"', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({
+        signal: 'DEPENDENCY_DIFF',
+        signals: '- BUNDLE_ANALYSIS',
+      }))
+    ).toThrow(/Cannot combine "signals"/);
+  });
+
+  it('throws when "signals" is combined with "template"', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({
+        template: 'DEPLOYMENT',
+        signals: '- TEST_RESULTS',
+      }))
+    ).toThrow(/Cannot combine "signals"/);
+  });
+
+  it('throws when "signals" is combined with "comment"', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({
+        comment: 'Hello',
+        signals: '- TEST_RESULTS',
+      }))
+    ).toThrow(/Cannot combine "signals"/);
+  });
+
+  it('does not throw when bundle inputs are set and signals includes BUNDLE_ANALYSIS', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({
+        signals: '- DEPENDENCY_DIFF\n- BUNDLE_ANALYSIS',
+        bundleReportPath: '.next/analyze/',
+        bundleBaselinePath: 'baseline/',
+        include: 'dependencies',
+      }))
+    ).not.toThrow();
+  });
+
+  it('throws when bundle inputs are set and signals does not include BUNDLE_ANALYSIS', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({
+        signals: '- DEPENDENCY_DIFF',
+        bundleReportPath: '.next/analyze/',
+      }))
+    ).toThrow(/BUNDLE_ANALYSIS/);
+  });
+
+  it('throws when "signals" is an empty list', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({ signals: '   \n# nothing' }))
+    ).toThrow(/Could not parse any signals/);
+  });
+
+  it('throws when "signals" contains an unknown name', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({ signals: '- NOT_A_SIGNAL' }))
+    ).toThrow(/Unknown signal "NOT_A_SIGNAL"/);
+  });
+
+  it('throws when "signals" lists the same signal twice', () => {
+    expect(() =>
+      validateInputs(makeRawInputs({
+        signals: '- DEPENDENCY_DIFF\n- DEPENDENCY_DIFF',
+      }))
+    ).toThrow(/Duplicate signal "DEPENDENCY_DIFF"/);
   });
 });
 

@@ -3,13 +3,20 @@ import type { ActionInputs } from '../types';
 import {
   type OsvQuery,
   type OsvBatchResponse,
+  type LoadedManifest,
+  type PnpmCatalogs,
   isLocalDep,
   isSemver,
-  getBaseSha,
-  readPackageJsonAtSha,
-  readHeadPackageJson,
+  getComparisonShas,
+  loadManifestsAtSha,
+  loadPnpmCatalogsAtSha,
+  readDependencyField,
+  indexPackageVersions,
+  resolveDependencySpecifier,
+  manifestLabel,
+  isMonorepo,
   batchOsvQuery,
-  formatTimestamp,
+  EMPTY_PNPM_CATALOGS,
 } from './utils';
 
 export { isLocalDep, isSemver };
@@ -21,9 +28,12 @@ export { isLocalDep, isSemver };
 type ChangeType = 'major' | 'minor' | 'patch' | 'unknown';
 
 interface DepChange {
+  manifest: string;
   name: string;
   from: string;
   to: string;
+  fromComparable: string;
+  toComparable: string;
   changeType: ChangeType;
   cveDelta: number | null;
 }
@@ -37,7 +47,6 @@ interface DependencyDiffOptions {
 export interface DependencyDiffResult {
   hasChanges: boolean;
   data?: Record<string, unknown>;
-  noChangesComment?: string;
 }
 
 // ============================================================================
@@ -124,14 +133,14 @@ export function formatCveDelta(delta: number | null): string {
  */
 async function queryCVEDeltas(changes: DepChange[]): Promise<void> {
   const queryable = changes.filter(
-    (c) => isSemver(c.from.replace(/^[~^=<>]+/, '')) && isSemver(c.to.replace(/^[~^=<>]+/, ''))
+    (c) => isSemver(c.fromComparable.replace(/^[~^=<>]+/, '')) && isSemver(c.toComparable.replace(/^[~^=<>]+/, ''))
   );
 
   if (queryable.length === 0) return;
 
   const queries: OsvQuery[] = queryable.flatMap((c) => [
-    { package: { name: c.name, ecosystem: 'npm' }, version: c.from.replace(/^[~^=<>]+/, '') },
-    { package: { name: c.name, ecosystem: 'npm' }, version: c.to.replace(/^[~^=<>]+/, '') },
+    { package: { name: c.name, ecosystem: 'npm' }, version: c.fromComparable.replace(/^[~^=<>]+/, '') },
+    { package: { name: c.name, ecosystem: 'npm' }, version: c.toComparable.replace(/^[~^=<>]+/, '') },
   ]);
 
   core.info(`🔍 Querying OSV for ${queryable.length} package(s)...`);
@@ -144,6 +153,101 @@ async function queryCVEDeltas(changes: DepChange[]): Promise<void> {
     const toVulns = toResult?.vulns?.length ?? 0;
     change.cveDelta = toVulns - fromVulns;
   });
+}
+
+export interface DependencyCatalogs {
+  base: PnpmCatalogs;
+  head: PnpmCatalogs;
+}
+
+/**
+ * Version changes per manifest path.
+ * Specifier strings are compared as written, except `catalog:` specifiers, which
+ * are resolved against that side's pnpm-workspace.yaml. A catalog version bump
+ * with an unchanged package.json is a change. `workspace:*` still uses the head
+ * package version only, so a local version move with the same alias is not.
+ * A path that exists on only one side is an empty manifest on the other.
+ * New manifests contribute nothing here; those packages belong to NEW_DEPENDENCY.
+ */
+export function collectDependencyChanges(
+  baseManifests: LoadedManifest[],
+  headManifests: LoadedManifest[],
+  includedFields: string[],
+  catalogs: DependencyCatalogs = { base: EMPTY_PNPM_CATALOGS, head: EMPTY_PNPM_CATALOGS },
+): DepChange[] {
+  const baseByPath = new Map(baseManifests.map((m) => [m.path, m.manifest]));
+  const headByPath = new Map(headManifests.map((m) => [m.path, m.manifest]));
+  const versionsByName = indexPackageVersions(headManifests);
+  const paths = [...new Set([...baseByPath.keys(), ...headByPath.keys()])].sort();
+  const changes: DepChange[] = [];
+
+  for (const path of paths) {
+    const baseManifest = baseByPath.get(path) ?? {};
+    const headManifest = headByPath.get(path) ?? {};
+    const label = manifestLabel(path);
+
+    for (const field of includedFields) {
+      const baseDeps = readDependencyField(baseManifest, field);
+      const headDeps = readDependencyField(headManifest, field);
+
+      for (const [name, headVersion] of Object.entries(headDeps)) {
+        const baseVersion = baseDeps[name];
+
+        // Only report version changes for packages that already existed in base.
+        if (!baseVersion) continue;
+
+        // Skip filesystem installs. workspace: and catalog: specifiers are real rows.
+        if (isLocalDep(baseVersion) || isLocalDep(headVersion)) continue;
+
+        const fromSpec = resolveDependencySpecifier(baseVersion, name, versionsByName, catalogs.base);
+        const toSpec = resolveDependencySpecifier(headVersion, name, versionsByName, catalogs.head);
+
+        if (baseVersion === headVersion && fromSpec.comparable === toSpec.comparable) continue;
+
+        changes.push({
+          manifest: label,
+          name,
+          from: fromSpec.display,
+          to: toSpec.display,
+          fromComparable: fromSpec.comparable,
+          toComparable: toSpec.comparable,
+          changeType: classifyChange(fromSpec.comparable, toSpec.comparable),
+          cveDelta: null,
+        });
+      }
+    }
+  }
+
+  return changes;
+}
+
+export function buildDependencyDiffData(
+  changes: DepChange[],
+  options: { showManifest: boolean },
+): Record<string, unknown> {
+  const { showManifest } = options;
+  const headers = [
+    ...(showManifest ? ['Workspace'] : []),
+    'Package',
+    'From \u2192 To',
+    'Type',
+    'CVEs',
+  ];
+
+  return {
+    title: `\uD83D\uDCE6 Dependency changes (${changes.length})`,
+    headers,
+    rows: changes.map((c) => ({
+      cells: [
+        ...(showManifest ? [{ markdown: c.manifest }] : []),
+        { markdown: c.name },
+        { markdown: `${formatVersion(c.from)} \u2192 ${formatVersion(c.to)}` },
+        { markdown: formatChangeType(c.changeType) },
+        { markdown: formatCveDelta(c.cveDelta) },
+      ],
+    })),
+    showTimestamp: true,
+  };
 }
 
 // ============================================================================
@@ -160,39 +264,22 @@ export async function runDependencyDiffSignal(inputs: ActionInputs): Promise<Dep
     maxDeps: Math.max(1, parseInt(inputs.maxDeps, 10) || 25),
   };
 
-  core.info(`📦 Scanning dependency fields: ${options.includedFields.join(', ')}`);
-
-  const baseSha = getBaseSha('DEPENDENCY_DIFF');
+  const { baseSha, headSha } = getComparisonShas('DEPENDENCY_DIFF');
   core.info(`🔀 Base SHA: ${baseSha}`);
+  core.info(`🔀 Head SHA: ${headSha}`);
 
-  const basePkg = readPackageJsonAtSha(baseSha, 'DEPENDENCY_DIFF');
-  const headPkg = readHeadPackageJson();
+  const baseManifests = loadManifestsAtSha(baseSha, 'DEPENDENCY_DIFF');
+  const headManifests = loadManifestsAtSha(headSha, 'DEPENDENCY_DIFF');
+  const baseCatalogs = loadPnpmCatalogsAtSha(baseSha, 'DEPENDENCY_DIFF');
+  const headCatalogs = loadPnpmCatalogsAtSha(headSha, 'DEPENDENCY_DIFF');
+  core.info(
+    `📦 Scanning ${headManifests.length} package.json file(s); fields: ${options.includedFields.join(', ')}`,
+  );
 
-  const changes: DepChange[] = [];
-
-  for (const field of options.includedFields) {
-    const baseDeps = basePkg[field] ?? {};
-    const headDeps = headPkg[field] ?? {};
-
-    for (const [name, headVersion] of Object.entries(headDeps)) {
-      const baseVersion = baseDeps[name];
-
-      // Only report version changes for packages that already existed in base
-      if (!baseVersion) continue;
-      if (baseVersion === headVersion) continue;
-
-      // Skip purely local / workspace references
-      if (isLocalDep(baseVersion) || isLocalDep(headVersion)) continue;
-
-      changes.push({
-        name,
-        from: baseVersion,
-        to: headVersion,
-        changeType: classifyChange(baseVersion, headVersion),
-        cveDelta: null,
-      });
-    }
-  }
+  const changes = collectDependencyChanges(baseManifests, headManifests, options.includedFields, {
+    base: baseCatalogs,
+    head: headCatalogs,
+  });
 
   // Apply limit before CVE queries to avoid unnecessary API calls
   const limited = changes.slice(0, options.maxDeps);
@@ -209,30 +296,15 @@ export async function runDependencyDiffSignal(inputs: ActionInputs): Promise<Dep
   }
 
   if (limited.length === 0) {
-    return {
-      hasChanges: false,
-      noChangesComment:
-        `## \uD83D\uDCE6 Dependency changes\n\n` +
-        `No dependency changes detected in the latest commit.\n\n` +
-        `<sub>Updated ${formatTimestamp()}</sub>`,
-    };
+    return { hasChanges: false };
   }
 
   core.info(`📋 Found ${limited.length} dependency change(s)`);
 
-  const data = {
-    title: `\uD83D\uDCE6 Dependency changes (${limited.length})`,
-    headers: ['Package', 'From \u2192 To', 'Type', 'CVEs'],
-    rows: limited.map((c) => ({
-      cells: [
-        { markdown: c.name },
-        { markdown: `${formatVersion(c.from)} \u2192 ${formatVersion(c.to)}` },
-        { markdown: formatChangeType(c.changeType) },
-        { markdown: formatCveDelta(c.cveDelta) },
-      ],
-    })),
-    showTimestamp: true,
+  return {
+    hasChanges: true,
+    data: buildDependencyDiffData(limited, {
+      showManifest: isMonorepo([...baseManifests, ...headManifests]),
+    }),
   };
-
-  return { hasChanges: true, data };
 }
